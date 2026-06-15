@@ -36,6 +36,30 @@ class TestAgentCRUD:
         assert agent["agent_type"] == "monitor_operative"
         assert agent["status"] == "idle"
 
+    def test_create_agent_recovers_surrogateescaped_utf8(self, manager):
+        def surrogateescaped(raw: bytes) -> str:
+            return "".join(
+                chr(byte) if byte < 0x80 else chr(0xDC00 + byte) for byte in raw
+            )
+
+        name = surrogateescaped(b"\xeb\x84\xa4\xec\x9d\xb4\xeb\xb2\x84")
+        instruction = surrogateescaped(
+            b"\xec\x87\xbc\xed\x95\x91 \xeb\xb6\x84\xec\x84\x9d"
+        )
+
+        agent = manager.create_agent(
+            name=name,
+            config={"instruction": instruction},
+        )
+
+        assert agent["name"] == "네이버"
+        assert agent["config"]["instruction"] == "쇼핑 분석"
+
+    def test_create_agent_replaces_unrecoverable_surrogate(self, manager):
+        agent = manager.create_agent(name="네이버\udced쇼핑")
+
+        assert agent["name"] == "네이버�쇼핑"
+
     def test_list_agents(self, manager):
         manager.create_agent(name="agent1", agent_type="simple")
         manager.create_agent(name="agent2", agent_type="orchestrator")

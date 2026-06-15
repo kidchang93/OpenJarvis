@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest import mock
 
+import httpx
 import pytest
 
 from openjarvis.core.registry import EngineRegistry
-from openjarvis.core.types import Message, Role
+from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.engine.cloud import (
     CloudEngine,
     _is_codex_model,
@@ -30,9 +32,10 @@ class TestEstimateCost:
 
 
 class TestCloudEngineHealth:
-    def test_health_no_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_health_no_keys(self, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
         EngineRegistry.register_value("cloud", CloudEngine)
         engine = CloudEngine()
         assert engine.health() is False
@@ -48,9 +51,12 @@ class TestCloudEngineHealth:
 
 
 class TestCloudEngineListModels:
-    def test_list_models_no_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_list_models_no_keys(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
         EngineRegistry.register_value("cloud", CloudEngine)
         engine = CloudEngine()
         assert engine.list_models() == []
@@ -250,16 +256,67 @@ class TestCodexClientInit:
         assert "codex/gpt-5-mini" in models
         assert "codex/gpt-5-mini-2025-08-07" in models
 
-    def test_no_codex_key_means_no_codex(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_no_codex_key_means_no_codex(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.delenv("OPENAI_CODEX_API_KEY", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
         engine = CloudEngine()
         assert engine._codex_client is None
         assert "codex/gpt-4o" not in engine.list_models()
 
+    def test_loads_codex_cli_chatgpt_login(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        monkeypatch.delenv("OPENAI_CODEX_API_KEY", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        (tmp_path / "auth.json").write_text(
+            json.dumps(
+                {
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "access_token": "header.payload.signature",
+                        "account_id": "account-123",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        engine = CloudEngine()
+
+        assert engine._codex_client == {
+            "token": "header.payload.signature",
+            "account_id": "account-123",
+            "url": "https://chatgpt.com/backend-api/codex/responses",
+            "source": "codex_auth_file",
+        }
+        assert "codex/gpt-5.4" in engine.list_models()
+
 
 class TestCodexGenerate:
+    def test_codex_sse_parser_keeps_completed_function_calls(self) -> None:
+        response = httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="\n".join(
+                [
+                    'data: {"type":"response.output_item.done","item":'
+                    '{"type":"function_call","call_id":"call_1",'
+                    '"name":"echo","arguments":"{}"}}',
+                    'data: {"type":"response.completed","response":'
+                    '{"output":[],"usage":{"input_tokens":1}}}',
+                    "data: [DONE]",
+                ]
+            ),
+        )
+
+        data = CloudEngine._codex_response_data(response)
+
+        assert data["output"][0]["call_id"] == "call_1"
+
     def test_generate_codex_uses_responses_api(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -278,6 +335,8 @@ class TestCodexGenerate:
         engine._codex_client = {
             "token": "test-token",
             "url": "https://api.openai.com/v1/responses",
+            "account_id": "",
+            "source": "environment",
         }
 
         with mock.patch(
@@ -298,14 +357,14 @@ class TestCodexGenerate:
         call_kwargs = mock_post.call_args
         sent_body = call_kwargs.kwargs["json"]
         assert sent_body["model"] == "gpt-5-mini-2025-08-07"
-        assert sent_body["stream"] is False
+        assert sent_body["stream"] is True
         assert "input" in sent_body  # Responses API format
         assert "messages" not in sent_body  # NOT chat completions
 
         # Verify correct headers
         sent_headers = call_kwargs.kwargs["headers"]
         assert sent_headers["Authorization"] == "Bearer test-token"
-        assert sent_headers["OpenAI-Beta"] == "responses=experimental"
+        assert "OpenAI-Beta" not in sent_headers
 
     def test_generate_codex_extracts_from_output_blocks(
         self, monkeypatch: pytest.MonkeyPatch
@@ -325,6 +384,8 @@ class TestCodexGenerate:
         engine._codex_client = {
             "token": "t",
             "url": "https://api.openai.com/v1/responses",
+            "account_id": "",
+            "source": "environment",
         }
 
         with mock.patch(
@@ -354,6 +415,8 @@ class TestCodexGenerate:
         engine._codex_client = {
             "token": "t",
             "url": "https://api.openai.com/v1/responses",
+            "account_id": "",
+            "source": "environment",
         }
 
         with mock.patch(
@@ -373,6 +436,93 @@ class TestCodexGenerate:
         # System message should NOT appear in input messages
         roles = [m["role"] for m in sent_body["input"]]
         assert "system" not in roles
+
+    def test_generate_codex_forwards_tools_and_parses_tool_calls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_response = mock.MagicMock()
+        fake_response.json.return_value = {
+            "output": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "naver_shopping",
+                    "arguments": '{"action":"analyze"}',
+                }
+            ],
+            "usage": {"input_tokens": 8, "output_tokens": 4},
+        }
+        fake_response.raise_for_status = mock.MagicMock()
+        engine = CloudEngine()
+        engine._codex_client = {
+            "token": "chatgpt-token",
+            "url": "https://chatgpt.com/backend-api/codex/responses",
+            "account_id": "account-123",
+            "source": "environment",
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "naver_shopping",
+                    "description": "Collect shopping data",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+
+        with mock.patch(
+            "openjarvis.engine.cloud.httpx.post",
+            return_value=fake_response,
+        ) as mock_post:
+            result = engine.generate(
+                [Message(role=Role.USER, content="Analyze")],
+                model="codex/gpt-5.4",
+                tools=tools,
+            )
+
+        assert result["tool_calls"] == [
+            {
+                "id": "call_123",
+                "name": "naver_shopping",
+                "arguments": '{"action":"analyze"}',
+            }
+        ]
+        sent = mock_post.call_args
+        assert sent.kwargs["headers"]["ChatGPT-Account-Id"] == "account-123"
+        assert sent.kwargs["json"]["tools"][0]["name"] == "naver_shopping"
+
+    def test_codex_build_input_includes_function_results(self) -> None:
+        instructions, items = CloudEngine._codex_build_input(
+            [
+                Message(role=Role.SYSTEM, content="Use tools"),
+                Message(
+                    role=Role.ASSISTANT,
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="call_123",
+                            name="naver_shopping",
+                            arguments='{"action":"analyze"}',
+                        )
+                    ],
+                ),
+                Message(
+                    role=Role.TOOL,
+                    content='{"products":[]}',
+                    tool_call_id="call_123",
+                    name="naver_shopping",
+                ),
+            ]
+        )
+
+        assert instructions == "Use tools"
+        assert items[0]["type"] == "function_call"
+        assert items[1] == {
+            "type": "function_call_output",
+            "call_id": "call_123",
+            "output": '{"products":[]}',
+        }
 
     def test_codex_close(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)

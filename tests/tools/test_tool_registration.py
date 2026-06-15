@@ -40,6 +40,8 @@ EXPECTED_TOOLS = {
     "channel_status",
     # http_request.py
     "http_request",
+    # naver_shopping.py
+    "naver_shopping",
     # shell_exec.py
     "shell_exec",
     # memory_manage.py

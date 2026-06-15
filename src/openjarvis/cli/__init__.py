@@ -54,7 +54,9 @@ from openjarvis.cli.workflow_cmd import workflow
 def cli(ctx: click.Context, verbose: bool, quiet: bool) -> None:
     """Top-level CLI group."""
     from openjarvis.cli.log_config import setup_logging
+    from openjarvis.core.credentials import inject_credentials
 
+    inject_credentials()
     ctx.ensure_object(dict)
     ctx.obj["verbose"] = verbose
     ctx.obj["quiet"] = quiet

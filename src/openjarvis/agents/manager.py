@@ -17,6 +17,30 @@ from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
+
+def _normalize_utf8(value: Any) -> Any:
+    """Recover surrogate-escaped terminal input before SQLite persistence."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            try:
+                raw = value.encode("utf-8", errors="surrogateescape")
+            except UnicodeEncodeError:
+                return value.encode("utf-8", errors="replace").decode("utf-8")
+            return raw.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {
+            _normalize_utf8(key): _normalize_utf8(item) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_normalize_utf8(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_utf8(item) for item in value)
+    return value
+
+
 _CREATE_AGENTS = """\
 CREATE TABLE IF NOT EXISTS managed_agents (
     id              TEXT PRIMARY KEY,
@@ -194,7 +218,9 @@ class AgentManager:
         # import-order coupling with the executor module.
         from openjarvis.agents.executor import _AGENT_TICK_DEFAULT_MODEL
 
-        config = dict(config or {})
+        name = _normalize_utf8(name)
+        agent_type = _normalize_utf8(agent_type)
+        config = _normalize_utf8(dict(config or {}))
         if not config.get("model"):
             config["model"] = _AGENT_TICK_DEFAULT_MODEL
         config_json = json.dumps(config)

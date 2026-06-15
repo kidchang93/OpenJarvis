@@ -19,7 +19,9 @@ _LOCK = threading.Lock()
 _DEFAULT_PATH = Path.home() / ".openjarvis" / "credentials.toml"
 
 TOOL_CREDENTIALS: dict[str, list[str]] = {
+    "openai": ["OPENAI_API_KEY"],
     "web_search": ["TAVILY_API_KEY"],
+    "naver_shopping": ["NAVER_CLIENT_ID", "NAVER_CLIENT_SECRET"],
     "image_generate": ["OPENAI_API_KEY"],
     "slack": ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
     "telegram": ["TELEGRAM_BOT_TOKEN"],

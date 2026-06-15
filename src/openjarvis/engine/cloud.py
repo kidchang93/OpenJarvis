@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import time
+from base64 import urlsafe_b64decode
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import httpx
@@ -52,6 +54,7 @@ PRICING: Dict[str, tuple[float, float]] = {
 
 # Well-known model IDs per provider
 _OPENAI_MODELS = [
+    "gpt-5.5",
     "gpt-4o",
     "gpt-4o-mini",
     "gpt-5",
@@ -99,6 +102,7 @@ _OPENROUTER_POPULAR = [
 # Codex models — prefixed with "codex/" for ChatGPT Plus/Pro subscribers.
 # Uses the Responses API at chatgpt.com, not the standard OpenAI API.
 _CODEX_MODELS = [
+    "codex/gpt-5.4",
     "codex/gpt-4o",
     "codex/gpt-4o-mini",
     "codex/o3-mini",
@@ -117,6 +121,44 @@ def _is_openrouter_model(model: str) -> bool:
 
 def _is_codex_model(model: str) -> bool:
     return model.startswith("codex/")
+
+
+def _jwt_payload(token: str) -> Dict[str, Any]:
+    """Decode public JWT claims without verifying or logging the token."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(urlsafe_b64decode(payload))
+    except (IndexError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _load_codex_auth_file() -> Dict[str, str] | None:
+    """Load the current Codex CLI ChatGPT login without copying credentials."""
+    codex_home = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
+    try:
+        auth = json.loads((codex_home / "auth.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if auth.get("auth_mode") != "chatgpt":
+        return None
+    tokens = auth.get("tokens") or {}
+    token = str(tokens.get("access_token") or "")
+    if not token:
+        return None
+    account_id = str(tokens.get("account_id") or "")
+    if not account_id:
+        claims = _jwt_payload(token)
+        account_id = str(
+            (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id")
+            or ""
+        )
+    return {
+        "token": token,
+        "account_id": account_id,
+        "url": "https://chatgpt.com/backend-api/codex/responses",
+        "source": "codex_auth_file",
+    }
 
 
 def _is_anthropic_model(model: str) -> bool:
@@ -346,7 +388,11 @@ class CloudEngine(InferenceEngine):
             self._codex_client = {
                 "token": codex_token,
                 "url": codex_url,
+                "account_id": os.environ.get("OPENAI_CODEX_ACCOUNT_ID", ""),
+                "source": "environment",
             }
+        else:
+            self._codex_client = _load_codex_auth_file()
 
     def _prepare_anthropic_messages(
         self,
@@ -416,14 +462,107 @@ class CloudEngine(InferenceEngine):
         for m in messages:
             if m.role.value == "system":
                 instructions = m.content
-            elif m.role.value in ("user", "assistant"):
+            elif m.role.value == "user":
                 input_msgs.append(
                     {
-                        "role": m.role.value,
+                        "role": "user",
                         "content": [{"type": "input_text", "text": m.content}],
                     }
                 )
+            elif m.role.value == "assistant":
+                if m.content:
+                    input_msgs.append(
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": m.content}],
+                        }
+                    )
+                for tool_call in m.tool_calls or []:
+                    input_msgs.append(
+                        {
+                            "type": "function_call",
+                            "call_id": tool_call.id,
+                            "name": tool_call.name,
+                            "arguments": tool_call.arguments,
+                        }
+                    )
+            elif m.role.value == "tool":
+                input_msgs.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": m.tool_call_id or "",
+                        "output": m.content,
+                    }
+                )
         return instructions, input_msgs
+
+    @staticmethod
+    def _codex_tools(openai_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        tools = []
+        for tool in openai_tools:
+            function = tool.get("function", {})
+            tools.append(
+                {
+                    "type": "function",
+                    "name": function.get("name", ""),
+                    "description": function.get("description", ""),
+                    "parameters": function.get("parameters", {}),
+                    "strict": False,
+                }
+            )
+        return tools
+
+    def _codex_request_config(self) -> Dict[str, str]:
+        """Refresh auth from the Codex cache before every request."""
+        if self._codex_client is None:
+            raise EngineConnectionError(
+                "Codex login not available. Run `codex login` first."
+            )
+        if self._codex_client.get("source") == "codex_auth_file":
+            refreshed = _load_codex_auth_file()
+            if refreshed is None:
+                raise EngineConnectionError(
+                    "Codex login expired or was removed. Run `codex login` again."
+                )
+            self._codex_client = refreshed
+        return self._codex_client
+
+    @staticmethod
+    def _codex_response_data(response: httpx.Response) -> Dict[str, Any]:
+        """Extract the final Responses object from JSON or buffered SSE."""
+        content_type = response.headers.get("content-type", "")
+        response_text = response.text
+        has_sse_body = isinstance(
+            response_text, str
+        ) and response_text.lstrip().startswith(("data:", "event:"))
+        if "text/event-stream" not in content_type and not has_sse_body:
+            return response.json()
+        final_response: Dict[str, Any] = {}
+        output_text = ""
+        output_items: List[Dict[str, Any]] = []
+        for line in response_text.splitlines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "response.output_text.delta":
+                output_text += str(event.get("delta") or "")
+            elif event.get("type") == "response.output_item.done":
+                item = event.get("item")
+                if isinstance(item, dict):
+                    output_items.append(item)
+            elif event.get("type") == "response.completed":
+                final_response = event.get("response") or {}
+        if output_text and not final_response.get("output_text"):
+            final_response["output_text"] = output_text
+        if output_items and not final_response.get("output"):
+            final_response["output"] = output_items
+        return final_response
 
     def _generate_codex(
         self,
@@ -435,38 +574,39 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Generate via Codex Responses API (ChatGPT Plus/Pro)."""
-        if self._codex_client is None:
-            raise EngineConnectionError(
-                "Codex client not available — set OPENAI_CODEX_API_KEY"
-            )
+        client = self._codex_request_config()
         actual_model = model.removeprefix("codex/")
         instructions, input_msgs = self._codex_build_input(messages)
+        raw_tools = kwargs.pop("tools", None)
 
         body: Dict[str, Any] = {
             "model": actual_model,
             "input": input_msgs,
             "store": False,
-            "stream": False,
+            "stream": True,
         }
-        if instructions:
-            body["instructions"] = instructions
+        body["instructions"] = instructions or "Follow the user's instructions."
+        if raw_tools:
+            body["tools"] = self._codex_tools(raw_tools)
 
         headers = {
-            "Authorization": f"Bearer {self._codex_client['token']}",
+            "Authorization": f"Bearer {client['token']}",
             "Content-Type": "application/json",
-            "OpenAI-Beta": "responses=experimental",
+            "Accept": "text/event-stream",
         }
+        if client.get("account_id"):
+            headers["ChatGPT-Account-Id"] = client["account_id"]
 
         t0 = time.monotonic()
         resp = httpx.post(
-            self._codex_client["url"],
+            client["url"],
             json=body,
             headers=headers,
             timeout=120.0,
         )
         elapsed = time.monotonic() - t0
         resp.raise_for_status()
-        data = resp.json()
+        data = self._codex_response_data(resp)
 
         # Extract text from Responses API output.
         # The output array contains items of type "reasoning" and "message";
@@ -486,8 +626,18 @@ class CloudEngine(InferenceEngine):
         usage_data = data.get("usage", {})
         prompt_tokens = usage_data.get("input_tokens", 0)
         completion_tokens = usage_data.get("output_tokens", 0)
+        tool_calls = []
+        for item in data.get("output", []):
+            if item.get("type") == "function_call":
+                tool_calls.append(
+                    {
+                        "id": item.get("call_id") or item.get("id") or "",
+                        "name": item.get("name", ""),
+                        "arguments": item.get("arguments", "{}"),
+                    }
+                )
 
-        return {
+        result = {
             "content": content,
             "usage": {
                 "prompt_tokens": prompt_tokens,
@@ -499,6 +649,9 @@ class CloudEngine(InferenceEngine):
             "cost_usd": 0.0,
             "ttft": elapsed,
         }
+        if tool_calls:
+            result["tool_calls"] = tool_calls
+        return result
 
     def _generate_openai(
         self,
@@ -1056,10 +1209,10 @@ class CloudEngine(InferenceEngine):
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         """Stream via Codex Responses API (SSE)."""
-        if self._codex_client is None:
-            raise EngineConnectionError("Codex client not available")
+        client_config = self._codex_request_config()
         actual_model = model.removeprefix("codex/")
         instructions, input_msgs = self._codex_build_input(messages)
+        raw_tools = kwargs.pop("tools", None)
 
         body: Dict[str, Any] = {
             "model": actual_model,
@@ -1067,20 +1220,22 @@ class CloudEngine(InferenceEngine):
             "store": False,
             "stream": True,
         }
-        if instructions:
-            body["instructions"] = instructions
+        body["instructions"] = instructions or "Follow the user's instructions."
+        if raw_tools:
+            body["tools"] = self._codex_tools(raw_tools)
 
         headers = {
-            "Authorization": f"Bearer {self._codex_client['token']}",
+            "Authorization": f"Bearer {client_config['token']}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
-            "OpenAI-Beta": "responses=experimental",
         }
+        if client_config.get("account_id"):
+            headers["ChatGPT-Account-Id"] = client_config["account_id"]
 
         async with httpx.AsyncClient() as client:
             async with client.stream(
                 "POST",
-                self._codex_client["url"],
+                client_config["url"],
                 json=body,
                 headers=headers,
                 timeout=120.0,
